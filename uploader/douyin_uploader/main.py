@@ -5,7 +5,9 @@ import asyncio
 import inspect
 import json
 import os
+import re
 import sys
+import time
 from pathlib import Path
 
 from patchright.async_api import Page
@@ -24,6 +26,100 @@ from utils.log import douyin_logger
 
 DOUYIN_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 DOUYIN_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
+DOUYIN_ARTICLE_EDITOR_URL = (
+    "https://creator.douyin.com/creator-micro/content/post/article"
+    "?enter_from=publish_page&media_type=article&type=new"
+)
+_MARKDOWN_IMAGE_RE = re.compile(r"^!\[[^\]]*\]\((.+?)\)$")
+_MARKDOWN_HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$")
+_MARKDOWN_BOLD_LINE_RE = re.compile(r"^\*\*(.+)\*\*$")
+
+
+def _resolve_douyin_proxy(proxy: str | None = None) -> dict | None:
+    server = (proxy or os.environ.get("DOUYIN_PROXY") or "").strip()
+    return {"server": server} if server else None
+
+
+def parse_douyin_article_blocks(content: str, base_dir: Path | None = None) -> list[dict]:
+    """将 Markdown/纯文本解析为抖音文章结构化块（h/b/p/img）。
+
+    支持的语法：
+    - `![说明](相对或绝对图片路径)` -> 正文插图块
+    - `# 标题` / `## 小节标题` -> 章节加粗标题块（前自动空行）
+    - `**加粗小标题**` -> 加粗小标题块
+    - 普通非空行 -> 正文段落块
+    """
+    blocks: list[dict] = []
+    for raw_line in (content or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        img_match = _MARKDOWN_IMAGE_RE.match(line)
+        if img_match:
+            raw_path = img_match.group(1).strip().strip('"').strip("'")
+            img_path = Path(raw_path)
+            if not img_path.is_absolute() and base_dir is not None:
+                img_path = (base_dir / img_path).resolve()
+            blocks.append({"type": "img", "path": str(img_path)})
+            continue
+        heading_match = _MARKDOWN_HEADING_RE.match(line)
+        if heading_match:
+            blocks.append({"type": "h", "text": heading_match.group(1).strip()})
+            continue
+        bold_match = _MARKDOWN_BOLD_LINE_RE.match(line)
+        if bold_match:
+            blocks.append({"type": "b", "text": bold_match.group(1).strip()})
+            continue
+        blocks.append({"type": "p", "text": line})
+    return blocks
+
+
+def load_douyin_article_file(content_file: str | Path) -> dict:
+    """读取文章内容文件（支持 .json 结构化配置，或 .md/.txt 文本/Markdown）。"""
+    path = Path(content_file).resolve()
+    raw = path.read_text(encoding="utf-8")
+    if path.suffix.lower() == ".json":
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError(f"文章 JSON 顶层必须是对象: {path}")
+        blocks = []
+        for item in payload.get("blocks") or []:
+            if not isinstance(item, dict) or "type" not in item:
+                raise ValueError(f"无效的文章 block 定义: {item}")
+            entry = dict(item)
+            if entry["type"] == "img":
+                img_p = Path(entry["path"])
+                if not img_p.is_absolute():
+                    img_p = (path.parent / img_p).resolve()
+                entry["path"] = str(img_p)
+            blocks.append(entry)
+        result = {
+            "blocks": blocks,
+            "title": payload.get("title") or "",
+            "summary": payload.get("summary") or "",
+            "tags": payload.get("tags") or [],
+            "bgm": payload.get("bgm") or "",
+            "header_image": None,
+            "cover_image": None,
+        }
+        for key in ("header_image", "cover_image"):
+            val = payload.get(key)
+            if val:
+                img_p = Path(val)
+                if not img_p.is_absolute():
+                    img_p = (path.parent / img_p).resolve()
+                result[key] = str(img_p)
+        return result
+
+    return {
+        "blocks": parse_douyin_article_blocks(raw, base_dir=path.parent),
+        "title": "",
+        "summary": "",
+        "tags": [],
+        "bgm": "",
+        "header_image": None,
+        "cover_image": None,
+    }
 
 
 def _msg(emoji: str, text: str) -> str:
@@ -110,12 +206,19 @@ def _build_login_result(success: bool, status: str, message: str, account_file: 
     }
 
 
-async def cookie_auth(account_file):
+async def cookie_auth(account_file, proxy: str | None = None):
     if not os.path.exists(account_file):
         return False
 
     use_headless = os.environ.get("DOUYIN_COOKIE_AUTH_HEADLESS", "true").lower() in ("1", "true", "yes")
-    launch_kwargs = {"headless": use_headless, "channel": "chromium", "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]}
+    launch_kwargs = {
+        "headless": use_headless,
+        "channel": "chromium",
+        "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+    }
+    resolved_proxy = _resolve_douyin_proxy(proxy)
+    if resolved_proxy:
+        launch_kwargs["proxy"] = resolved_proxy
     for _attempt in range(3):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(**launch_kwargs)
@@ -135,8 +238,8 @@ async def cookie_auth(account_file):
     return False
 
 
-async def douyin_setup(account_file, handle=False, return_detail=False, qrcode_callback=None, headless: bool = LOCAL_CHROME_HEADLESS, cdp_url: str | None = None):
-    if not os.path.exists(account_file) or not await cookie_auth(account_file):
+async def douyin_setup(account_file, handle=False, return_detail=False, qrcode_callback=None, headless: bool = LOCAL_CHROME_HEADLESS, cdp_url: str | None = None, proxy: str | None = None):
+    if not os.path.exists(account_file) or not await cookie_auth(account_file, proxy=proxy):
         if not handle:
             result = _build_login_result(False, "cookie_invalid", "cookie文件不存在或已失效", account_file)
             return result if return_detail else False
@@ -1275,11 +1378,15 @@ class DouYinNote(DouYinBaseUploader):
     async def upload_note_content(self, page: Page) -> None:
         douyin_logger.info(_msg("🏃", f"小人开始搬运图文，共 {len(self.image_paths)} 张图片"))
         douyin_logger.info(_msg("🔀", "小人正在切换到图文发布"))
-        await page.get_by_text("发布图文", exact=True).click()
+        publish_note_tab = page.get_by_text("发布图文", exact=True).first
+        await publish_note_tab.wait_for(state="visible", timeout=60000)
+        await publish_note_tab.click()
         await page.wait_for_timeout(1000)
 
         douyin_logger.info(_msg("📤", "小人正在上传图片"))
-        await page.locator("div[class^='container'] input[accept*='image']").set_input_files(self.image_paths)
+        image_input = page.locator("div[class^='container'] input[accept*='image']")
+        await image_input.wait_for(state="attached", timeout=60000)
+        await image_input.set_input_files(self.image_paths)
 
         while True:
             try:
@@ -1333,7 +1440,6 @@ class DouYinNote(DouYinBaseUploader):
             storage_state=f"{self.account_file}",
             permissions=["geolocation"],
         )
-        context = await set_init_script(context)
 
         upload_success = False
         try:
@@ -1353,5 +1459,425 @@ class DouYinNote(DouYinBaseUploader):
             await browser.close()
 
     async def douyin_upload_note(self):
+        async with async_playwright() as playwright:
+            await self.upload(playwright)
+
+
+class DouYinArticle(DouYinBaseUploader):
+    """抖音长文章发布器：支持富文本正文、正文插图、文章头图、封面设置、话题弹窗（最多 5 个）、配乐及定时发布。"""
+
+    def __init__(
+        self,
+        title: str,
+        account_file,
+        content: str = "",
+        blocks: list[dict] | None = None,
+        summary: str = "",
+        header_image: str | Path | None = None,
+        cover_image: str | Path | None = None,
+        tags: list[str] | None = None,
+        bgm: str = "",
+        publish_date: datetime | int = 0,
+        publish_strategy: str = DOUYIN_PUBLISH_STRATEGY_IMMEDIATE,
+        prepare_only: bool = False,
+        debug: bool = DEBUG_MODE,
+        headless: bool = LOCAL_CHROME_HEADLESS,
+        proxy: str | None = None,
+        base_dir: Path | None = None,
+    ):
+        super().__init__(
+            publish_date=publish_date,
+            account_file=account_file,
+            publish_strategy=publish_strategy,
+            debug=debug,
+            headless=headless,
+        )
+        self.title = (title or "").strip()
+        self.summary = (summary or "").strip()
+        self.content = content or ""
+        self.blocks = (
+            [dict(b) for b in blocks]
+            if blocks is not None
+            else parse_douyin_article_blocks(self.content, base_dir=base_dir)
+        )
+        self.header_image = str(header_image) if header_image else None
+        # 封面为抖音文章必填项；未单独传 cover_image 时自动回退使用 header_image
+        self.cover_image = str(cover_image) if cover_image else self.header_image
+        self.tags = [t.strip().lstrip("#") for t in (tags or []) if t and t.strip()]
+        self.bgm = (bgm or "").strip()
+        self.prepare_only = bool(prepare_only)
+        self.proxy = proxy
+        self.last_item_id: str | None = None
+
+    async def validate_upload_args(self) -> None:
+        if not self.title:
+            raise ValueError("文章标题不能为空")
+        if len(self.title) > 30:
+            raise ValueError(f"抖音文章标题不能超过 30 字，当前: {len(self.title)} 字")
+        if len(self.summary) > 30:
+            raise ValueError(f"抖音文章摘要不能超过 30 字，当前: {len(self.summary)} 字")
+        if len(self.tags) > 5:
+            raise ValueError(f"抖音文章最多支持 5 个话题，当前: {len(self.tags)} 个")
+        if not self.blocks:
+            raise ValueError("文章正文不能为空")
+
+        body_text_len = sum(len(b.get("text", "")) for b in self.blocks if b.get("type") != "img")
+        if body_text_len == 0:
+            raise ValueError("文章正文不能只包含空内容")
+        if body_text_len > 20000:
+            raise ValueError(f"抖音文章正文不能超过 20000 字符，当前: {body_text_len} 字符")
+
+        if not self.cover_image:
+            raise ValueError("抖音文章必须设置封面图（--cover 或 --header-image）")
+
+        if self.header_image:
+            self.header_image = str(self.validate_image_file(self.header_image))
+        self.cover_image = str(self.validate_image_file(self.cover_image))
+
+        normalized_blocks: list[dict] = []
+        for blk in self.blocks:
+            entry = dict(blk)
+            btype = entry.get("type", "p")
+            if btype == "img":
+                entry["path"] = str(self.validate_image_file(entry["path"]))
+            elif btype not in {"h", "b", "p"}:
+                raise ValueError(f"不支持的文章块类型: {btype}")
+            normalized_blocks.append(entry)
+        self.blocks = normalized_blocks
+
+        await self.validate_base_args()
+
+    async def _maybe_confirm_image_modal(self, page: Page, label: str, timeout_s: float = 15.0) -> None:
+        """上传头图或封面后若弹出裁切/编辑封面弹窗，等待 loading 结束并确认。"""
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            for btn_text in ("完成", "确定", "确认", "使用"):
+                btn = page.locator(
+                    f'[class*="modalOverlay"] button:has-text("{btn_text}"), '
+                    f'.semi-modal-content button:has-text("{btn_text}"), '
+                    f'[role="dialog"] button:has-text("{btn_text}")'
+                ).first
+                if await btn.count() > 0 and await btn.is_visible():
+                    txt = (await btn.inner_text() or "").strip()
+                    if "确认添加" in txt:
+                        continue
+                    is_loading = await btn.evaluate(
+                        "el => Boolean(el.disabled || el.classList.contains('semi-button-loading'))"
+                    )
+                    if is_loading:
+                        await page.wait_for_timeout(500)
+                        break
+                    douyin_logger.info(_msg("🖼️", f"[{label}] 点击弹窗确认按钮「{txt}」"))
+                    try:
+                        await btn.click(timeout=5000)
+                        await page.wait_for_timeout(2000)
+                        return
+                    except Exception:
+                        pass
+            await page.wait_for_timeout(400)
+
+    async def _insert_inline_image(self, page: Page, editor, img_path: str, expected_idx: int) -> None:
+        douyin_logger.info(_msg("🖼️", f"上传正文插图 #{expected_idx}: {Path(img_path).name}"))
+        icons = page.locator('[class*="icon-U3yHtX"]')
+        await icons.nth(6).click()
+
+        file_input = page.locator(
+            '.semi-modal-content input[type="file"], [role="dialog"] input[type="file"]'
+        ).first
+        await file_input.wait_for(state="attached", timeout=15000)
+        await file_input.set_input_files(img_path)
+
+        deadline = time.time() + 45
+        clicked_confirm = False
+        while time.time() < deadline:
+            cnt = await page.evaluate(
+                '() => document.querySelectorAll(\'.tiptap.ProseMirror[contenteditable="true"] img\').length'
+            )
+            if cnt >= expected_idx:
+                break
+            if not clicked_confirm:
+                for btn_text in ("确定", "确认", "完成", "插入"):
+                    btn = page.locator(f'.semi-modal-content button:has-text("{btn_text}")').first
+                    if await btn.count() > 0 and await btn.is_visible():
+                        is_loading = await btn.evaluate(
+                            "el => Boolean(el.disabled || el.classList.contains('semi-button-loading'))"
+                        )
+                        if not is_loading:
+                            try:
+                                await btn.click(timeout=5000)
+                                clicked_confirm = True
+                                await page.wait_for_timeout(1500)
+                            except Exception:
+                                pass
+                        break
+            await page.wait_for_timeout(500)
+
+        await page.wait_for_timeout(1500)
+        cnt = await page.evaluate(
+            '() => document.querySelectorAll(\'.tiptap.ProseMirror[contenteditable="true"] img\').length'
+        )
+        if cnt < expected_idx:
+            raise RuntimeError(f"正文插图上传失败: {img_path}（编辑器图片数 {cnt} < {expected_idx}）")
+
+        await editor.click()
+        await page.wait_for_timeout(150)
+        await page.keyboard.press("Meta+ArrowDown")
+        await page.wait_for_timeout(150)
+        await page.keyboard.press("ArrowRight")
+        await page.wait_for_timeout(150)
+        await page.keyboard.press("Enter")
+        await page.wait_for_timeout(200)
+
+    async def _fill_article_body(self, page: Page) -> None:
+        editor = page.locator('.tiptap.ProseMirror[contenteditable="true"]').first
+        await editor.wait_for(state="visible", timeout=20000)
+        await editor.click()
+        await page.wait_for_timeout(300)
+
+        bold_icon = page.locator('[class*="icon-U3yHtX"]').nth(3)
+
+        async def ensure_bold(want: bool) -> None:
+            is_active = await bold_icon.evaluate(
+                "el => el.className.includes('active') || el.getAttribute('aria-pressed') === 'true'"
+            )
+            if bool(is_active) != want:
+                await bold_icon.click()
+                await page.wait_for_timeout(120)
+
+        img_count = 0
+        for blk in self.blocks:
+            btype = blk.get("type", "p")
+            if btype == "img":
+                await ensure_bold(False)
+                img_count += 1
+                await self._insert_inline_image(page, editor, blk["path"], img_count)
+                continue
+
+            text = blk.get("text", "")
+            if btype == "h":
+                await page.keyboard.press("Enter")
+                await page.wait_for_timeout(100)
+                await ensure_bold(True)
+                await page.keyboard.insert_text(text)
+                await ensure_bold(False)
+                await page.keyboard.press("Enter")
+            elif btype == "b":
+                await ensure_bold(True)
+                await page.keyboard.insert_text(text)
+                await ensure_bold(False)
+                await page.keyboard.press("Enter")
+            else:
+                await ensure_bold(False)
+                await page.keyboard.insert_text(text)
+                await page.keyboard.press("Enter")
+            await page.wait_for_timeout(100)
+
+            present = await page.evaluate(
+                """(needle) => {
+                    const ed = document.querySelector('.tiptap.ProseMirror[contenteditable="true"]');
+                    return (ed?.innerText || '').includes(needle);
+                }""",
+                text[:16],
+            )
+            if not present:
+                await editor.click()
+                await page.keyboard.press("Meta+ArrowDown")
+                await page.keyboard.press("Enter")
+                if btype in ("h", "b"):
+                    await ensure_bold(True)
+                    await page.keyboard.insert_text(text)
+                    await ensure_bold(False)
+                else:
+                    await ensure_bold(False)
+                    await page.keyboard.insert_text(text)
+                await page.keyboard.press("Enter")
+                await page.wait_for_timeout(150)
+
+        full_text = await page.evaluate(
+            '() => document.querySelector(\'.tiptap.ProseMirror[contenteditable="true"]\')?.innerText || ""'
+        )
+        missing = [
+            b["text"][:20]
+            for b in self.blocks
+            if b.get("type") != "img" and b.get("text", "")[:16] not in full_text
+        ]
+        if missing:
+            raise RuntimeError(f"文章正文写入不完整，缺失段落: {missing}")
+        douyin_logger.info(_msg("📝", f"文章正文写入完成，共 {len(full_text.strip())} 字符、{img_count} 张插图"))
+
+    async def _upload_header_and_cover(self, page: Page) -> None:
+        if self.header_image:
+            douyin_logger.info(_msg("🖼️", f"上传文章头图: {Path(self.header_image).name}"))
+            async with page.expect_file_chooser(timeout=10000) as fc_info:
+                await page.get_by_text("点击上传图片", exact=True).first.click()
+            fc = await fc_info.value
+            await fc.set_files(self.header_image)
+            await page.wait_for_timeout(2000)
+            await self._maybe_confirm_image_modal(page, "文章头图", timeout_s=15.0)
+            await page.wait_for_timeout(1500)
+
+        if self.cover_image:
+            douyin_logger.info(_msg("🖼️", f"上传文章封面: {Path(self.cover_image).name}"))
+            async with page.expect_file_chooser(timeout=10000) as fc_info:
+                await page.get_by_text("点击上传封面图", exact=True).first.click()
+            fc = await fc_info.value
+            await fc.set_files(self.cover_image)
+            await page.wait_for_timeout(2000)
+            await self._maybe_confirm_image_modal(page, "文章封面", timeout_s=15.0)
+            await page.wait_for_timeout(1500)
+
+    async def _add_article_topics(self, page: Page) -> None:
+        if not self.tags:
+            return
+        douyin_logger.info(_msg("🏷️", f"添加 {len(self.tags)} 个文章话题: {self.tags}"))
+        await page.get_by_text("点击添加话题").first.click()
+        inp = page.locator('input[placeholder*="搜索或输入你想添加的话题"]').first
+        await inp.wait_for(state="visible", timeout=10000)
+
+        for tag in self.tags:
+            await inp.click()
+            await inp.fill("")
+            await page.wait_for_timeout(150)
+            await inp.fill(tag)
+            await page.wait_for_timeout(1800)
+
+            items = page.locator('[class*="dropdownItem-"]')
+            cnt = await items.count()
+            picked_idx = None
+            for idx in range(cnt):
+                txt = (await items.nth(idx).inner_text() or "").strip()
+                first_line = txt.split("\n")[0].replace(" ", "")
+                if first_line == f"#{tag}":
+                    picked_idx = idx
+                    break
+            if picked_idx is None and cnt > 0:
+                picked_idx = 0
+            if picked_idx is None:
+                raise RuntimeError(f"话题 #{tag} 未找到候选下拉项")
+            await items.nth(picked_idx).click()
+            await page.wait_for_timeout(600)
+
+        confirm_btn = page.locator('button:has-text("确认添加")').first
+        confirm_txt = (await confirm_btn.inner_text() or "").replace("\n", " ").strip()
+        if f"{len(self.tags)}/5" not in confirm_txt:
+            raise RuntimeError(f"文章话题未选齐，确认按钮显示: {confirm_txt}")
+        await confirm_btn.click()
+        await page.wait_for_timeout(1500)
+
+    async def upload_article_content(self, page: Page) -> None:
+        api_responses: list[dict] = []
+
+        async def _capture_response(resp) -> None:
+            if resp.request.method != "POST":
+                return
+            if any(k in resp.url for k in ("create_v2", "article/create", "item/create")):
+                try:
+                    body = (await resp.text())[:500]
+                except Exception:
+                    body = ""
+                api_responses.append({"url": resp.url, "status": resp.status, "body": body})
+                douyin_logger.info(_msg("📡", f"发布接口 {resp.status}: {body[:200]}"))
+
+        page.on("response", lambda resp: asyncio.create_task(_capture_response(resp)))
+
+        title_input = page.locator('input[placeholder*="请输入文章标题"]').first
+        await title_input.wait_for(state="visible", timeout=30000)
+        await page.wait_for_timeout(1500)
+
+        douyin_logger.info(_msg("✍️", f"填写文章标题: {self.title}"))
+        await title_input.fill(self.title)
+
+        if self.summary:
+            summary_input = page.locator('input[placeholder*="添加内容摘要"]').first
+            await summary_input.fill(self.summary)
+            await page.wait_for_timeout(300)
+
+        await self._fill_article_body(page)
+        await self._upload_header_and_cover(page)
+        await self._add_article_topics(page)
+
+        if self.bgm:
+            await self.select_bgm(page, self.bgm)
+
+        if self.publish_strategy == DOUYIN_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
+            await self.set_schedule_time_douyin(page, self.publish_date)
+
+        if self.prepare_only:
+            douyin_logger.info(_msg("👀", "prepare_only=True，已完成文章填写与核对，不点击发布"))
+            return
+
+        publish_button = page.get_by_role("button", name="发布", exact=True).first
+        await publish_button.scroll_into_view_if_needed()
+        await publish_button.click()
+
+        published = False
+        for _ in range(25):
+            if "content/manage" in page.url:
+                published = True
+                break
+            for resp in api_responses:
+                if '"status_code":0' in resp["body"] or '"status_code": 0' in resp["body"]:
+                    try:
+                        parsed = json.loads(resp["body"])
+                        self.last_item_id = parsed.get("item_id")
+                    except Exception:
+                        pass
+                    published = True
+                    break
+            if published:
+                break
+            await asyncio.sleep(1)
+
+        if not published:
+            raise RuntimeError(f"抖音文章发布未在预期时间内确认成功，当前 URL: {page.url}")
+
+        for resp in api_responses:
+            if not self.last_item_id and '"item_id"' in resp["body"]:
+                try:
+                    self.last_item_id = json.loads(resp["body"]).get("item_id")
+                except Exception:
+                    pass
+        douyin_logger.success(_msg("🥳", f"抖音文章发布成功（item_id={self.last_item_id or 'unknown'}）"))
+
+    async def upload(self, playwright: Playwright) -> None:
+        douyin_logger.info(_msg("🧍", "小人先检查 cookie、文章内容与图片"))
+        await self.validate_upload_args()
+        douyin_logger.info(_msg("🥳", "抖音文章发布前检查通过"))
+
+        launch_kwargs = {
+            "headless": self.headless,
+            "channel": "chromium",
+            "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+        }
+        resolved_proxy = _resolve_douyin_proxy(self.proxy)
+        if resolved_proxy:
+            launch_kwargs["proxy"] = resolved_proxy
+
+        browser = await playwright.chromium.launch(**launch_kwargs)
+        context = await browser.new_context(
+            storage_state=f"{self.account_file}",
+            bypass_csp=True,
+            viewport={"width": 1440, "height": 900},
+            permissions=["geolocation"],
+        )
+
+        upload_success = False
+        try:
+            page = await context.new_page()
+            douyin_logger.info(_msg("🧭", "小人正在打开抖音文章编辑器"))
+            await page.goto(DOUYIN_ARTICLE_EDITOR_URL, wait_until="domcontentloaded", timeout=90000)
+            await self.upload_article_content(page)
+            upload_success = True
+        finally:
+            if upload_success and not self.prepare_only:
+                await context.storage_state(path=self.account_file)
+                douyin_logger.success(_msg("🥳", "cookie 更新完毕"))
+                await asyncio.sleep(2)
+            try:
+                await context.close()
+            finally:
+                await browser.close()
+
+    async def douyin_upload_article(self):
         async with async_playwright() as playwright:
             await self.upload(playwright)

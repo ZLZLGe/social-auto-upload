@@ -89,6 +89,39 @@ sau douyin upload-note \
   - `--headless`
   - `--headed`
 
+### 上传文章
+
+```bash
+sau douyin upload-article \
+  --account <account> \
+  --title "<title>" \
+  [--summary "<summary>"] \
+  [--content "<text>" | --content-file <md/txt/json>] \
+  [--header-image <image-path>] \
+  [--cover <image-path>] \
+  [--tags tag1,tag2] \
+  [--bgm "<music-name>"] \
+  [--schedule "YYYY-MM-DD HH:MM"] \
+  [--prepare-only] \
+  [--proxy <http://127.0.0.1:7890>] \
+  [--debug] \
+  [--headless | --headed]
+```
+
+- 必填参数:
+  - `--account`
+  - `--title`（≤ 30 字；若使用结构化 JSON `--content-file` 且文件内已提供 `title`，命令行可省略）
+  - 正文内容（`--content` 或 `--content-file`，支持 `.md` / `.txt` 的 `![说明](图片路径)` 行内插图与 `# 标题` / `**加粗**`，或结构化 `.json`）
+  - 封面图（`--cover`，或传 `--header-image` 自动回退作为封面；推荐 3:4 竖版 `1080×1440`）
+- 可选参数:
+  - `--summary`（≤ 30 字）
+  - `--header-image`（文章头图，推荐 3:4 竖版，主体放中上部避开推荐流标题叠加）
+  - `--tags`（逗号分隔，最多 5 个）
+  - `--bgm`（配乐名称，通过抖音侧边栏搜索并应用）
+  - `--schedule`（定时发布，`YYYY-MM-DD HH:MM`）
+  - `--prepare-only`（只填写并核验，不点击发布）
+  - `--proxy`（可选浏览器代理，也可通过环境变量 `DOUYIN_PROXY` 配置）
+
 ## 发布策略
 
 - 如果不传 `--schedule`，CLI 使用立即发布

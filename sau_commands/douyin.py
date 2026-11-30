@@ -7,10 +7,13 @@ from pathlib import Path
 from uploader.douyin_uploader.main import (
     DOUYIN_PUBLISH_STRATEGY_IMMEDIATE,
     DOUYIN_PUBLISH_STRATEGY_SCHEDULED,
+    DouYinArticle,
     DouYinNote,
     DouYinVideo,
     cookie_auth as douyin_cookie_auth,
     douyin_setup,
+    load_douyin_article_file,
+    parse_douyin_article_blocks,
 )
 from sau_commands.arguments import (
     SCHEDULE_FORMAT,
@@ -65,6 +68,25 @@ def register(platform_parsers):
     upload_note_parser.add_argument("--schedule", type=schedule_value, help=f"Schedule time in {schedule_help}")
     add_runtime_flags(upload_note_parser)
 
+    upload_article_parser = douyin_actions.add_parser("upload-article", help="Upload one long-form article to Douyin")
+    upload_article_parser.add_argument("--account", required=True, help="Douyin user-defined account_name")
+    upload_article_parser.add_argument("--title", default="", help="Article title (<= 30 chars; optional if provided in JSON --content-file)")
+    upload_article_parser.add_argument("--summary", default="", help="Optional article summary (<= 30 chars)")
+    upload_article_parser.add_argument("--content", default="", help="Inline article content (plain text or Markdown)")
+    upload_article_parser.add_argument(
+        "--content-file",
+        type=existing_file_path,
+        help="Article content file (.md/.txt with inline ![](img) or structured .json)",
+    )
+    upload_article_parser.add_argument("--header-image", type=existing_file_path, help="Optional article header image (3:4 portrait recommended)")
+    upload_article_parser.add_argument("--cover", type=existing_file_path, help="Article cover image (3:4 portrait; falls back to --header-image)")
+    upload_article_parser.add_argument("--tags", default="", help="Comma-separated topics (max 5), e.g. tag1,tag2")
+    upload_article_parser.add_argument("--bgm", default="", help="Optional BGM music name to search and select")
+    upload_article_parser.add_argument("--schedule", type=schedule_value, help=f"Schedule time in {schedule_help}")
+    upload_article_parser.add_argument("--prepare-only", action="store_true", help="Fill editor and validate without clicking publish")
+    upload_article_parser.add_argument("--proxy", default="", help="Optional browser proxy server, e.g. http://127.0.0.1:7890")
+    add_runtime_flags(upload_article_parser)
+
 
 @dataclass(slots=True)
 class DouyinVideoUploadRequest:
@@ -98,6 +120,24 @@ class DouyinNoteUploadRequest:
     debug: bool = True
     headless: bool = True
     bgm: str = ""
+
+
+@dataclass(slots=True)
+class DouyinArticleUploadRequest:
+    account_name: str
+    title: str
+    blocks: list[dict]
+    summary: str = ""
+    header_image: Path | None = None
+    cover_image: Path | None = None
+    tags: list[str] | None = None
+    bgm: str = ""
+    publish_date: datetime | int = 0
+    publish_strategy: str = DOUYIN_PUBLISH_STRATEGY_IMMEDIATE
+    prepare_only: bool = False
+    debug: bool = True
+    headless: bool = True
+    proxy: str = ""
 
 
 async def login_douyin_account(account_name: str, headless: bool = True) -> dict:
@@ -169,6 +209,34 @@ async def upload_note(request: DouyinNoteUploadRequest) -> Path:
     return account_file
 
 
+async def upload_article(request: DouyinArticleUploadRequest) -> Path:
+    account_file = resolve_account_file("douyin", request.account_name)
+    is_ready = await douyin_setup(str(account_file), handle=False, proxy=request.proxy or None)
+    if not is_ready:
+        raise RuntimeError(
+            f"Douyin cookie is missing or expired: {account_file}. Run `sau douyin login --account {request.account_name}` first."
+        )
+
+    app = DouYinArticle(
+        title=request.title,
+        account_file=str(account_file),
+        blocks=request.blocks,
+        summary=request.summary,
+        header_image=request.header_image,
+        cover_image=request.cover_image,
+        tags=request.tags or [],
+        bgm=request.bgm,
+        publish_date=request.publish_date,
+        publish_strategy=request.publish_strategy,
+        prepare_only=request.prepare_only,
+        debug=request.debug,
+        headless=request.headless,
+        proxy=request.proxy or None,
+    )
+    await app.douyin_upload_article()
+    return account_file
+
+
 async def run(args):
     """执行本平台命令；发布结果由平台实现核验。"""
     if args.action == "login":
@@ -232,6 +300,49 @@ async def run(args):
         )
         await upload_note(request)
         print(f"Douyin note upload submitted: {len(request.image_files)} images")
+        return 0
+
+    if args.action == "upload-article":
+        loaded = {
+            "blocks": [],
+            "title": "",
+            "summary": "",
+            "tags": [],
+            "bgm": "",
+            "header_image": None,
+            "cover_image": None,
+        }
+        if args.content_file:
+            loaded = load_douyin_article_file(args.content_file)
+        elif args.content:
+            loaded["blocks"] = parse_douyin_article_blocks(args.content)
+
+        title = (args.title or loaded["title"]).strip()
+        summary = (args.summary or loaded["summary"]).strip()
+        tags = parse_tags(args.tags) if args.tags else list(loaded["tags"])
+        bgm = (args.bgm or loaded["bgm"]).strip()
+        header_image = args.header_image or (Path(loaded["header_image"]) if loaded["header_image"] else None)
+        cover_image = args.cover or (Path(loaded["cover_image"]) if loaded["cover_image"] else None)
+
+        request = DouyinArticleUploadRequest(
+            account_name=args.account,
+            title=title,
+            blocks=loaded["blocks"],
+            summary=summary,
+            header_image=header_image,
+            cover_image=cover_image,
+            tags=tags,
+            bgm=bgm,
+            publish_date=args.schedule or 0,
+            publish_strategy=publish_strategy,
+            prepare_only=bool(args.prepare_only),
+            debug=args.debug,
+            headless=args.headless,
+            proxy=args.proxy or "",
+        )
+        await upload_article(request)
+        status = "prepared" if request.prepare_only else "submitted"
+        print(f"Douyin article upload {status}: {request.title}")
         return 0
 
     raise RuntimeError(f"Unsupported Douyin action: {args.action}")

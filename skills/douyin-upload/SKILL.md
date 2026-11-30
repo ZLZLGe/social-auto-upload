@@ -24,11 +24,13 @@ summary: 使用 sau 登录抖音并发布视频或图文。
 | cookie 校验 | `sau douyin check --account <name>` | 检查指定账号 cookie 是否有效 |
 | 视频上传 | `sau douyin upload-video ...` | 上传并发布抖音视频 |
 | 图文上传 | `sau douyin upload-note ...` | 上传并发布抖音图文 |
+| 文章上传 | `sau douyin upload-article ...` | 上传并发布抖音长文章（含正文插图、头图封面、话题与配乐） |
 
 元数据约定：
 
 - 视频使用 `title + desc + tags`
 - 图文使用 `title + note + tags`
+- 文章使用 `title + summary + content/content-file + header-image/cover + tags + bgm`
 
 ## 默认工作流
 
