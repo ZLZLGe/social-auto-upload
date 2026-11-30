@@ -10,7 +10,7 @@
 
 支持的视频、文章、图文发布平台及对应入口见下表。
 
-CLI 命令按平台维护在 `sau_commands/`，发布流程位于 `uploader/`。日常变更记录见 [CHANGELOG.md](./CHANGELOG.md)，稳定版本通过 GitHub Release 发布。
+CLI 命令按平台维护在 `sau_commands/`，发布流程位于 `uploader/`。日常变更记录见 [CHANGELOG.md](./CHANGELOG.md)，本 fork 的增强改动与排坑记录见 [FORK_NOTES.md](./FORK_NOTES.md)。
 
 <img src="media/show/tkupload.gif" alt="tiktok show" width="800"/>
 
@@ -30,7 +30,7 @@ CLI 命令按平台维护在 `sau_commands/`，发布流程位于 `uploader/`。
 
 | 平台 | 登录/账号准备 | 视频 | 文章 | 图文 | 定时发布 | CLI | Skill | 说明 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 抖音 | ✅ | ✅ | - | ✅ | ✅ | ✅ | ✅ | 视频与图文发布 |
+| 抖音 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 视频、文章（支持正文插图、头图/封面、话题、配乐）与图文发布；见 [抖音 Skill](./skills/douyin-upload/SKILL.md) |
 | Bilibili | ✅ | ✅ | - | - | ✅ | ✅ | ✅ | 视频发布；运行时自动准备 `biliup` |
 | 小红书（浏览器版） | ✅ | ✅ | - | ✅ | ✅ | ✅ | ✅ | 视频与图文发布 |
 | 快手 | ✅ | ✅ | - | ✅ | ✅ | ✅ | ✅ | 视频与图文发布 |
@@ -55,7 +55,7 @@ CLI 命令按平台维护在 `sau_commands/`，发布流程位于 `uploader/`。
 | 内容形态 | 平台与入口 |
 | --- | --- |
 | 视频 | 抖音、快手、小红书、Bilibili、视频号、百家号、大鱼号、知乎、YouTube 等；CLI 示例见下方和[CLI 使用说明](./docs/CLI.md) |
-| 文章 | 大鱼号[文章发布](./docs/dayu-article.md)、雪球[长文与配图](./docs/xueqiu.md)、知乎[文章发布](./skills/zhihu-upload/SKILL.md#文章) |
+| 文章 | 抖音[文章发布](./skills/douyin-upload/references/cli-contract.md#上传文章)、大鱼号[文章发布](./docs/dayu-article.md)、雪球[长文与配图](./docs/xueqiu.md)、知乎[文章发布](./skills/zhihu-upload/SKILL.md#文章) |
 | 图文 | 抖音、快手、小红书、Facebook、Facebook Page、Instagram；CLI 示例见[CLI 使用说明](./docs/CLI.md) |
 
 文章主题预览及 Markdown 转 HTML：见 [文章文件与主题渲染](./docs/article.md)。内置 `default/grace/simple/modern/plain` 主题；大鱼号可直接接收 Markdown，并将主题转换为保留文字颜色、背景和近似字号的兼容排版，圆角和精确间距等效果可能与本地预览不同。
@@ -155,11 +155,13 @@ sau facebook-page upload-video --account <account_name> --file videos/demo.mp4 -
 
 | 平台 | 正文与说明 |
 | --- | --- |
+| 抖音 | Markdown / TXT / JSON、正文插图、3:4 头图与封面、话题（最多 5 个）、配乐及定时发布，见[抖音 CLI 契约](./skills/douyin-upload/references/cli-contract.md#上传文章) |
 | 大鱼号 | HTML / Markdown / TXT、正文插图及封面，见[文章发布](./docs/dayu-article.md) |
 | 雪球 | HTML / Markdown / TXT、正文原位置配图及独立封面，见[长文发布](./docs/xueqiu.md) |
 | 知乎 | HTML / Markdown / TXT、正文原位置配图，见[文章发布](./skills/zhihu-upload/SKILL.md#文章) |
 
 ```bash
+sau douyin upload-article --account creator --title "文章标题" --summary "文章摘要" --content-file examples/article.md --header-image header.png --cover cover.png --tags "话题1,话题2" --bgm "背景音乐名"
 sau dayu upload-article --account creator --title "如何阅读作品数据面板" --content-file examples/dayu_article.html --source "无需标注" --cover-indices 1
 sau xueqiu upload-article --help
 sau zhihu upload-article --account creator --title "文章标题" --content-file examples/article.md
@@ -207,6 +209,7 @@ sau dayu upload-article --account <account_name> --title "如何阅读作品数�
 - 浏览器平台统一约定：
 - 视频使用 `title + desc + tags`
 - 抖音、快手、小红书的图片笔记使用 `title + note + tags`
+- 抖音文章使用 `title + summary + content/content-file + header-image/cover + tags + bgm`，支持 Markdown/TXT 行内插图与结构化 JSON，且支持 `--prepare-only` 预演与 `--proxy` / `DOUYIN_PROXY`
 - 大鱼号文章使用 `title + content-file + source`，正文保存在 HTML、Markdown 或 TXT 文件中
 - Bilibili CLI 不要求用户手动安装 `biliup`
 - 首次运行相关命令时，程序会自动下载 `biliup`
